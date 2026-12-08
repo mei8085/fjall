@@ -26,6 +26,10 @@ pub struct Writer {
     buf: Vec<u8>,
     is_buffer_dirty: bool,
 
+    /// `true` if the file contains written data that has not been
+    /// fsynced yet (it may still only reside in OS buffers).
+    is_unsynced: bool,
+
     compression: CompressionType,
     compression_threshold: usize,
 }
@@ -144,6 +148,7 @@ impl Writer {
             file: BufWriter::new(file),
             buf: Vec::new(),
             is_buffer_dirty: false,
+            is_unsynced: false,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
@@ -177,6 +182,7 @@ impl Writer {
                 file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
                 buf: Vec::new(),
                 is_buffer_dirty: false,
+                is_unsynced: false,
                 compression: CompressionType::None,
                 compression_threshold: 0,
             });
@@ -194,9 +200,16 @@ impl Writer {
             file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
             buf: Vec::new(),
             is_buffer_dirty: false,
+            is_unsynced: false,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
+    }
+
+    /// Returns `true` if the journal contains data that has not been fsynced yet.
+    #[doc(hidden)]
+    pub fn is_unsynced(&self) -> bool {
+        self.is_unsynced
     }
 
     /// Persists the journal file.
@@ -216,7 +229,13 @@ impl Writer {
             self.is_buffer_dirty = false;
         }
 
-        match mode {
+        // NOTE: If nothing was written since the last successful sync,
+        // everything written so far is already durable, so the sync can be skipped
+        if !self.is_unsynced {
+            return Ok(());
+        }
+
+        let result = match mode {
             PersistMode::SyncAll => self.file.get_mut().sync_all().inspect_err(|e| {
                 log::error!(
                     "Failed to fsync journal file at {}: {e:?}",
@@ -230,7 +249,13 @@ impl Writer {
                 );
             }),
             PersistMode::Buffer => Ok(()),
+        };
+
+        if result.is_ok() && !matches!(mode, PersistMode::Buffer) {
+            self.is_unsynced = false;
         }
+
+        result
     }
 
     /// Writes a batch start marker to the journal
@@ -264,6 +289,7 @@ impl Writer {
         seqno: u64,
     ) -> crate::Result<usize> {
         self.is_buffer_dirty = true;
+        self.is_unsynced = true;
 
         let mut hasher = xxhash_rust::xxh3::Xxh3::default();
         let mut byte_count = 0;
@@ -303,6 +329,7 @@ impl Writer {
         seqno: SeqNo,
     ) -> crate::Result<usize> {
         self.is_buffer_dirty = true;
+        self.is_unsynced = true;
 
         let mut hasher = xxhash_rust::xxh3::Xxh3::default();
         let mut byte_count = 0;
@@ -334,6 +361,7 @@ impl Writer {
         }
 
         self.is_buffer_dirty = true;
+        self.is_unsynced = true;
 
         self.buf.clear();
 

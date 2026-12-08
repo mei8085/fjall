@@ -294,6 +294,12 @@ impl Database {
                 .disk_space_used())
     }
 
+    /// Returns `true` if the journal contains data that has not been fsynced yet.
+    #[doc(hidden)]
+    pub fn journal_is_unsynced(&self) -> crate::Result<bool> {
+        self.supervisor.journal.is_unsynced()
+    }
+
     /// Returns the disk space usage of the entire database.
     ///
     /// # Examples

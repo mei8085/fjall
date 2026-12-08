@@ -148,6 +148,18 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
             };
 
             {
+                // IMPORTANT: Flushing a memtable makes this keyspace's share of any
+                // journaled batch durable in its LSM-tree, independent of the journal.
+                // To keep cross-keyspace batches atomic (they must appear entirely or
+                // not at all) even across power loss, the journal must be durable
+                // *before* any keyspace can make part of a batch durable on its own.
+                // Otherwise, a flushed keyspace's half of a batch could survive a power
+                // loss in its tables, while the unflushed keyspaces' halves vanish
+                // along with the unsynced journal tail.
+                ctx.supervisor
+                    .journal
+                    .persist(crate::PersistMode::SyncAll)?;
+
                 log::trace!("acquiring journal lock to maybe rotate journal");
                 let mut journal_writer = ctx.supervisor.journal.get_writer()?;
 

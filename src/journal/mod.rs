@@ -124,6 +124,12 @@ impl Journal {
         journal_writer.persist(mode).map_err(Into::into)
     }
 
+    /// Returns `true` if the journal contains data that has not been fsynced yet.
+    #[doc(hidden)]
+    pub fn is_unsynced(&self) -> crate::Result<bool> {
+        Ok(self.get_writer()?.is_unsynced())
+    }
+
     pub fn recover<P: AsRef<Path>>(
         path: P,
         compression: CompressionType,

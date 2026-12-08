@@ -1,3 +1,7 @@
+# Unreleased
+
+- [fix] Sync the journal before flushing a memtable, so a memtable flush cannot make one keyspace's share of a cross-keyspace batch durable while the rest of the batch only exists in the unsynced journal; cross-keyspace batches now appear entirely or not at all, even across power loss
+
 # 3.1.0
 
 - [feat] Implemented support for compaction filters (custom logic during compactions)
