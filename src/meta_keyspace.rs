@@ -4,7 +4,10 @@
 
 use crate::{db::Keyspaces, keyspace::InternalKeyspaceId, Keyspace};
 use byteview::StrView;
-use lsm_tree::{AbstractTree, AnyTree, SeqNo, SequenceNumberCounter, UserValue};
+use lsm_tree::{
+    AbstractTree, AnyTree, Guard as IterGuard, SeqNo, SequenceNumberCounter, UserValue,
+};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 pub fn encode_config_key(keyspace_id: InternalKeyspaceId, name: &str) -> crate::UserKey {
@@ -30,6 +33,56 @@ pub fn encode_config_key(keyspace_id: InternalKeyspaceId, name: &str) -> crate::
     key.freeze().into()
 }
 
+/// Meta key storing the monotonic keyspace-ID high-water mark.
+///
+/// Its value is the next ID that may be allocated (`max_ever_allocated_id + 1`)
+/// encoded as big-endian `u64`. It is committed in the same ingestion batch as
+/// a new keyspace's registry entries, so ID allocation and registration become
+/// atomic with respect to the meta keyspace.
+///
+/// Persisting the watermark means keyspace IDs are never reused after
+/// delete/recreate cycles or restarts: a freshly created keyspace can never
+/// target a directory (or journal records) that belonged to a deleted
+/// incarnation carrying the same numeric ID.
+///
+/// Key layout: the single tag byte `b'i'`.
+pub fn encode_id_watermark_key() -> crate::UserKey {
+    crate::UserKey::from(&b"i"[..])
+}
+
+fn encode_id_watermark_value(next_id: InternalKeyspaceId) -> UserValue {
+    UserValue::new(&next_id.to_be_bytes())
+}
+
+/// Reads a big-endian `u64` from the first 8 bytes of `bytes`, returning
+/// `None` if the slice is too short.
+fn read_u64_be_prefix(bytes: &[u8]) -> Option<InternalKeyspaceId> {
+    let raw: [u8; std::mem::size_of::<InternalKeyspaceId>()] = bytes.get(..8)?.try_into().ok()?;
+    Some(InternalKeyspaceId::from_be_bytes(raw))
+}
+
+fn decode_id_watermark(value: &[u8]) -> Option<InternalKeyspaceId> {
+    read_u64_be_prefix(value)
+}
+
+/// A point-in-time snapshot of the meta keyspace's keyspace registry,
+/// loaded with a single scan during recovery.
+///
+/// This replaces dozens of per-keyspace point reads (one per config field and
+/// one ID->name resolution per directory / journal record), which is what
+/// made reopening databases with many keyspaces slow.
+#[derive(Debug, Default)]
+pub(crate) struct KeyspaceRegistry {
+    /// Live `n<id>` -> name mappings (tombstoned entries are not yielded).
+    pub names: HashMap<InternalKeyspaceId, StrView>,
+
+    /// Live `c<id><config-name>` -> encoded config values, grouped by ID.
+    pub configs: HashMap<InternalKeyspaceId, HashMap<String, UserValue>>,
+
+    /// Persisted monotonic ID high-water mark (next allocatable ID).
+    pub id_watermark: Option<InternalKeyspaceId>,
+}
+
 /// The meta keyspace keeps mappings of keyspace names to their internal IDs and configurations
 ///
 /// The meta keyspace is always keyspace #0.
@@ -39,6 +92,7 @@ pub fn encode_config_key(keyspace_id: InternalKeyspaceId, name: &str) -> crate::
 /// ```md
 /// 'c' + <keyspace_id> + <config_key> -> <serialized config parameter>
 /// 'n' + <keyspace_id>                -> <name as UTF-8 bytes>
+/// 'i'                                -> <next keyspace id, big-endian u64>
 /// ```
 #[derive(Clone)]
 pub struct MetaKeyspace {
@@ -76,13 +130,76 @@ impl MetaKeyspace {
         self.inner.len(SeqNo::MAX, None).map_err(Into::into)
     }
 
-    pub(crate) fn get_kv_for_config(
-        &self,
-        keyspace_id: InternalKeyspaceId,
-        name: &str,
-    ) -> crate::Result<Option<UserValue>> {
-        let key = encode_config_key(keyspace_id, name);
-        self.inner.get(key, SeqNo::MAX).map_err(Into::into)
+    /// Loads the whole keyspace registry in a single meta-tree scan.
+    ///
+    /// The meta tree only contains registry keys (`c*`, `n*`, `i`), so a full
+    /// scan is cheap and avoids issuing ~20 point reads per keyspace during
+    /// recovery. The MVCC iterator at `SeqNo::MAX` yields only the latest
+    /// visible version of each key, so tombstoned (deleted) keyspaces are
+    /// automatically excluded.
+    pub(crate) fn load_registry(&self) -> crate::Result<KeyspaceRegistry> {
+        let mut registry = KeyspaceRegistry::default();
+
+        for guard in self.inner.iter(SeqNo::MAX, None) {
+            let (key, value) = guard.into_inner()?;
+            let key = key.as_ref();
+
+            let Some((tag, rest)) = key.split_first() else {
+                continue;
+            };
+
+            match tag {
+                // 'n' + u64 BE id -> name
+                b'n' => {
+                    let Some(id) = read_u64_be_prefix(rest) else {
+                        continue;
+                    };
+
+                    let Ok(name) = std::str::from_utf8(&value) else {
+                        log::error!(
+                            "Keyspace name for id={id} in meta keyspace is not valid UTF-8 - registry corrupted"
+                        );
+                        return Err(crate::Error::Unrecoverable);
+                    };
+
+                    registry.names.insert(id, StrView::from(name));
+                }
+                // 'c' + u64 BE id + config key name -> encoded config value
+                b'c' => {
+                    let Some(id) = read_u64_be_prefix(rest) else {
+                        continue;
+                    };
+
+                    let Some(config_name_bytes) = rest.get(8..) else {
+                        continue;
+                    };
+
+                    let Ok(config_name) = std::str::from_utf8(config_name_bytes) else {
+                        log::error!(
+                            "Config key name for keyspace id={id} in meta keyspace is not valid UTF-8 - registry corrupted"
+                        );
+                        return Err(crate::Error::Unrecoverable);
+                    };
+
+                    registry
+                        .configs
+                        .entry(id)
+                        .or_default()
+                        .insert(config_name.to_owned(), value);
+                }
+                // 'i' -> u64 BE next keyspace id
+                b'i' => {
+                    if let Some(watermark) = decode_id_watermark(&value) {
+                        registry.id_watermark = Some(watermark);
+                    }
+                }
+                _ => {
+                    log::warn!("Unknown key in meta keyspace: {key:?}");
+                }
+            }
+        }
+
+        Ok(registry)
     }
 
     fn maintenance(&self) -> crate::Result<()> {
@@ -117,6 +234,14 @@ impl MetaKeyspace {
 
             (key.into(), value)
         });
+
+        // Persist the monotonic ID high-water mark in the SAME ingestion batch
+        // as the registry entries, so the allocation cannot be lost or observed
+        // without the keyspace registration (and vice versa).
+        kvs.push((
+            encode_id_watermark_key(),
+            encode_id_watermark_value(keyspace_id + 1),
+        ));
 
         kvs.sort_by(|(a, _), (b, _)| a.cmp(b));
 
@@ -193,25 +318,6 @@ impl MetaKeyspace {
             .ok();
 
         Ok(())
-    }
-
-    pub(crate) fn resolve_id(&self, id: InternalKeyspaceId) -> crate::Result<Option<StrView>> {
-        #[expect(unsafe_code, clippy::indexing_slicing)]
-        let key = {
-            let mut builder = unsafe {
-                lsm_tree::Slice::builder_unzeroed(std::mem::size_of::<InternalKeyspaceId>() + 1)
-            };
-            builder[0] = b'n';
-            builder[1..].copy_from_slice(&id.to_be_bytes());
-            builder.freeze()
-        };
-
-        Ok(self.inner.get(key, SeqNo::MAX)?.map(|v| {
-            #[expect(clippy::expect_used, reason = "keyspace open only accepts &str")]
-            let name = std::str::from_utf8(&v).expect("should be utf-8");
-
-            name.into()
-        }))
     }
 
     pub(crate) fn keyspace_exists(&self, name: &str) -> bool {
@@ -362,13 +468,24 @@ mod tests {
 
             db.delete_keyspace(tree)?;
             assert!(!path.try_exists()?);
-            assert_eq!(0, db.meta_keyspace.len()?);
+
+            // The registry entries of the deleted keyspace are gone; the
+            // monotonic ID watermark (`i` key, next id = 2) is retained so the
+            // deleted id 1 can never be reused.
+            let registry = db.meta_keyspace.load_registry()?;
+            assert!(registry.names.is_empty());
+            assert!(registry.configs.is_empty());
+            assert_eq!(Some(2), registry.id_watermark);
         }
 
         {
             let db = Database::builder(&folder).open()?;
             assert!(!path.try_exists()?);
-            assert_eq!(0, db.meta_keyspace.len()?);
+
+            let registry = db.meta_keyspace.load_registry()?;
+            assert!(registry.names.is_empty());
+            assert!(registry.configs.is_empty());
+            assert_eq!(Some(2), registry.id_watermark);
         }
 
         Ok(())

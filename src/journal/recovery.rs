@@ -77,15 +77,22 @@ pub fn recover_journals<P: AsRef<Path>>(
             sealed: journal_fragments,
             was_active_created: false,
         },
-        None => RecoveryResult {
-            active: {
-                let id: JournalId = max_journal_id + 1;
+        None => {
+            // No journal fragments exist (e.g. the journal files were removed
+            // while the database metadata remains). Create a fresh active
+            // journal with a proper `.jnl` file name. The id keeps advancing
+            // past any ids we may have observed, so a later scan can never
+            // mistake this file for a sealed fragment or collide with it.
+            let id: JournalId = max_journal_id + 1;
 
-                Journal::create_new(path.join(id.to_string()))?
-                    .with_compression(compression, compression_threshold)
-            },
-            sealed: vec![],
-            was_active_created: true,
-        },
+            let active_path = path.join(format!("{id}.jnl"));
+
+            RecoveryResult {
+                active: Journal::create_new(active_path)?
+                    .with_compression(compression, compression_threshold),
+                sealed: vec![],
+                was_active_created: true,
+            }
+        }
     })
 }

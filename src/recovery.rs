@@ -9,6 +9,7 @@ use crate::{
     },
     keyspace::{
         apply_to_base_config, options::CreateOptions as KeyspaceCreateOptions, InternalKeyspaceId,
+        KeyspaceKey,
     },
     meta_keyspace::MetaKeyspace,
     Database, HashMap, Keyspace,
@@ -16,8 +17,20 @@ use crate::{
 use lsm_tree::AbstractTree;
 use std::path::PathBuf;
 
-/// Recovers keyspaces
-pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::Result<()> {
+/// Recovers keyspaces.
+///
+/// The meta keyspace registry is scanned once; the on-disk `keyspaces/<id>`
+/// directories are then reconciled against it. Directories without a live
+/// registry mapping (deleted keyspaces whose folder cleanup was deferred or
+/// interrupted) are removed.
+///
+/// Returns the authoritative `keyspace_id -> name` map, which is used while
+/// replaying journals so recovery never needs to query the meta tree per
+/// journal record.
+pub fn recover_keyspaces(
+    db: &Database,
+    meta_keyspace: &MetaKeyspace,
+) -> crate::Result<std::collections::HashMap<InternalKeyspaceId, KeyspaceKey>> {
     let keyspaces_folder = db.config.path.join(KEYSPACES_FOLDER);
 
     log::trace!("Recovering keyspaces in {}", keyspaces_folder.display());
@@ -25,7 +38,18 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
     #[expect(clippy::expect_used)]
     let mut keyspaces_lock = db.supervisor.keyspaces.write().expect("lock is poisoned");
 
-    let mut highest_id = 1;
+    // Single-scan authoritative registry: live name mappings, config KVs and
+    // the persistent ID high-water mark.
+    let registry = meta_keyspace.load_registry()?;
+
+    let mut id_names: std::collections::HashMap<InternalKeyspaceId, KeyspaceKey> =
+        std::collections::HashMap::with_capacity(registry.names.len());
+
+    for (id, name) in &registry.names {
+        id_names.insert(*id, name.clone());
+    }
+
+    let mut max_seen_id = 1u64;
 
     for dirent in std::fs::read_dir(&keyspaces_folder)? {
         let dirent = dirent?;
@@ -51,13 +75,20 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
             continue;
         }
 
-        highest_id = highest_id.max(keyspace_id);
+        max_seen_id = max_seen_id.max(keyspace_id);
 
-        let Some(keyspace_name) = meta_keyspace.resolve_id(keyspace_id)? else {
+        // The meta registry's `n<id>` mapping is the source of truth for the
+        // keyspace lifecycle. A directory without a live mapping belongs to
+        // a deleted keyspace (its folder removal may have been deferred to
+        // the last handle drop or interrupted by a crash/restart) and is
+        // reclaimed here, so a later ID allocation can never open stale data.
+        let Some(keyspace_name) = registry.names.get(&keyspace_id) else {
             log::debug!("Deleting unreferenced keyspace id={keyspace_id}");
-            std::fs::remove_dir_all(keyspace_path)?;
+            std::fs::remove_dir_all(&keyspace_path)?;
             continue;
         };
+
+        max_seen_id = max_seen_id.max(keyspace_id);
 
         log::trace!("Recovering keyspace {keyspace_id}");
 
@@ -73,14 +104,21 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
 
         let path = keyspaces_folder.join(keyspace_id.to_string());
 
-        let mut recovered_config = KeyspaceCreateOptions::from_kvs(keyspace_id, &db.meta_keyspace)?;
+        let config_kvs = registry.configs.get(&keyspace_id).ok_or_else(|| {
+            log::error!(
+                "Keyspace {keyspace_id} ({keyspace_name:?}) has a name mapping but no config - registry is inconsistent"
+            );
+            crate::Error::Unrecoverable
+        })?;
+
+        let mut recovered_config = KeyspaceCreateOptions::from_registry(keyspace_id, config_kvs)?;
 
         // Install compaction filter factory if needed
         if let Some(f) = db
             .config
             .compaction_filter_factory_assigner
             .as_ref()
-            .and_then(|f| f(&keyspace_name))
+            .and_then(|f| f(keyspace_name))
         {
             recovered_config = recovered_config.with_compaction_filter_factory(f);
         }
@@ -111,15 +149,33 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
         log::trace!("Recovered keyspace {keyspace_name:?}");
     }
 
-    db.keyspace_id_counter.set(highest_id + 1);
+    // Account for registry IDs without a directory entry as well, so the ID
+    // counter never moves backwards.
+    for id in registry.names.keys().chain(registry.configs.keys()) {
+        max_seen_id = max_seen_id.max(*id);
+    }
 
-    Ok(())
+    // Persistent monotonic identity: the watermark is the authoritative next
+    // allocatable ID and guarantees deleted IDs are never recycled. For
+    // databases created before the watermark existed, fall back to the largest
+    // ID observed on disk/in the registry.
+    let next_id = registry.id_watermark.unwrap_or(1).max(max_seen_id + 1);
+
+    db.keyspace_id_counter.set(next_id);
+
+    log::debug!(
+        "Keyspace ID counter initialized to {next_id} (watermark={:?}, max_seen={max_seen_id})",
+        registry.id_watermark
+    );
+
+    Ok(id_names)
 }
 
 #[expect(clippy::too_many_lines)]
 pub fn recover_sealed_memtables(
     db: &Database,
     sealed_journal_paths: &[PathBuf],
+    id_names: &std::collections::HashMap<InternalKeyspaceId, KeyspaceKey>,
 ) -> crate::Result<()> {
     #[expect(clippy::expect_used)]
     let mut journal_manager_lock = db
@@ -147,7 +203,9 @@ pub fn recover_sealed_memtables(
             let batch = batch?;
 
             for item in batch.items {
-                let Some(keyspace_name) = db.meta_keyspace.resolve_id(item.keyspace_id)? else {
+                let Some(keyspace_name) = id_names.get(&item.keyspace_id).cloned() else {
+                    // The keyspace was deleted (its ID has no live registry
+                    // mapping) or its directory could not be recovered.
                     continue;
                 };
 
@@ -184,7 +242,7 @@ pub fn recover_sealed_memtables(
             }
 
             for keyspace_id in &batch.cleared_keyspaces {
-                let Some(keyspace_name) = db.meta_keyspace.resolve_id(*keyspace_id)? else {
+                let Some(keyspace_name) = id_names.get(keyspace_id).cloned() else {
                     continue;
                 };
 

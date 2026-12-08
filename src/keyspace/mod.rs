@@ -335,6 +335,27 @@ impl Keyspace {
 
         std::fs::create_dir_all(&base_folder)?;
 
+        // Defense-in-depth for persistent identity: a freshly allocated ID is
+        // backed by the monotonic meta watermark and is therefore greater than
+        // every ID ever registered; recovery also removes directories that
+        // lack a live registry mapping. If a fully initialized tree directory
+        // nonetheless exists at this path (an orphan left by an interrupted
+        // deletion / crash), it belongs to a deleted incarnation. Opening it
+        // would make the new keyspace read the old keyspace's data, so remove
+        // the orphan before creating the new empty tree.
+        let manifest_marker = base_folder.join(LSM_CURRENT_VERSION_MARKER);
+
+        if manifest_marker.try_exists()? {
+            log::warn!(
+                "Stale keyspace directory {} exists for newly allocated id={keyspace_id}; \
+                 removing orphaned data to prevent identity cross-talk",
+                base_folder.display(),
+            );
+
+            std::fs::remove_dir_all(&base_folder)?;
+            std::fs::create_dir_all(&base_folder)?;
+        }
+
         let base_config = lsm_tree::Config::new(
             base_folder,
             db.supervisor.seqno.clone(),

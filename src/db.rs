@@ -615,6 +615,20 @@ impl Database {
         ]))
         .open()?;
 
+        // The meta keyspace is written through ingestion using the shared seqno
+        // counter. lsm-tree does not restore the counter from persisted tables
+        // on open, and the keyspace recovery further down only reconciles the
+        // user trees. After delete-heavy restarts (for example all user
+        // keyspaces deleted), the counter could otherwise restart at 0, so a
+        // new meta write would reuse the seqno of a persisted registry key.
+        // Equal-seqno MVCC versions make resolution ambiguous and can let a
+        // stale registry value (an old ID watermark or a recycled ID mapping)
+        // win. Advance the shared counter past the meta tree's persisted
+        // high-water mark before any new meta or user write.
+        if let Some(meta_highest_seqno) = meta_tree.get_highest_seqno() {
+            seqno.fetch_max(meta_highest_seqno + 1);
+        }
+
         let keyspaces = Arc::new(RwLock::default());
 
         let meta_keyspace = MetaKeyspace::new(
@@ -655,8 +669,9 @@ impl Database {
 
         let db = Self(Arc::new(inner));
 
-        // Recover keyspaces
-        recover_keyspaces(&db, &meta_keyspace)?;
+        // Recover keyspaces. Returns the authoritative id -> name map used
+        // to resolve journal records without querying the meta tree per item.
+        let id_names = recover_keyspaces(&db, &meta_keyspace)?;
 
         // Recover sealed memtables by walking through old journals
         recover_sealed_memtables(
@@ -665,6 +680,7 @@ impl Database {
                 .into_iter()
                 .map(|(_, x)| x)
                 .collect::<Vec<_>>(),
+            &id_names,
         )?;
 
         {
@@ -691,8 +707,9 @@ impl Database {
                     let batch = batch?;
 
                     for item in batch.items {
-                        let Some(keyspace_name) = db.meta_keyspace.resolve_id(item.keyspace_id)?
-                        else {
+                        let Some(keyspace_name) = id_names.get(&item.keyspace_id).cloned() else {
+                            // The keyspace was deleted or is otherwise not part
+                            // of the recovered registry - drop its stale records.
                             continue;
                         };
 
@@ -719,7 +736,7 @@ impl Database {
                     }
 
                     for keyspace_id in &batch.cleared_keyspaces {
-                        let Some(keyspace_name) = db.meta_keyspace.resolve_id(*keyspace_id)? else {
+                        let Some(keyspace_name) = id_names.get(keyspace_id).cloned() else {
                             continue;
                         };
 
