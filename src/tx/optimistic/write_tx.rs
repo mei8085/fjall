@@ -97,7 +97,15 @@ impl Readable for WriteTransaction {
         key: K,
     ) -> crate::Result<Option<u32>> {
         let keyspace = keyspace.as_ref();
-        self.inner.size_of(keyspace, key)
+
+        let res = self.inner.size_of(keyspace, key.as_ref())?;
+
+        // NOTE: The returned size is derived from the stored value, so this
+        // read has to take part in conflict checking. Otherwise a decision
+        // based on it could be serialized incorrectly (write skew).
+        self.cm.mark_read(keyspace.id, key.as_ref().into());
+
+        Ok(res)
     }
 
     fn iter(&self, keyspace: impl AsRef<Keyspace>) -> Iter {
