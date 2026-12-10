@@ -687,20 +687,54 @@ impl Database {
 
                 let reader = db.supervisor.journal.get_reader()?;
 
+                // NOTE: The active journal may contain batches that were already
+                // flushed into tables before shutdown (the journal is only rotated
+                // lazily, not on every flush). Replay must stop at each keyspace's
+                // persisted seqno, otherwise already-persisted items would be
+                // flushed *again*, creating duplicate tables.
+                //
+                // The persisted seqno cannot change during recovery because the
+                // worker pool is only started afterwards, so it can be cached
+                // per keyspace.
+                let mut persisted_seqnos: HashMap<crate::keyspace::InternalKeyspaceId, Option<lsm_tree::SeqNo>> =
+                    HashMap::default();
+
+                // NOTE: Resolving a keyspace ID costs a point lookup into the
+                // meta tree, so cache the resolved handles per keyspace
+                let mut resolved_keyspaces: HashMap<crate::keyspace::InternalKeyspaceId, Option<Keyspace>> =
+                    HashMap::default();
+
                 for batch in reader {
                     let batch = batch?;
 
                     for item in batch.items {
-                        let Some(keyspace_name) = db.meta_keyspace.resolve_id(item.keyspace_id)?
-                        else {
-                            continue;
+                        let keyspace = match resolved_keyspaces.entry(item.keyspace_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let resolved = db
+                                    .meta_keyspace
+                                    .resolve_id(item.keyspace_id)?
+                                    .and_then(|name| keyspaces.get(&name).cloned());
+
+                                e.insert(resolved)
+                            }
                         };
 
-                        let Some(keyspace) = keyspaces.get(&keyspace_name) else {
+                        let Some(keyspace) = keyspace else {
                             continue;
                         };
 
                         let tree = &keyspace.tree;
+
+                        // IMPORTANT: Skip items that are already persisted in
+                        // tables, so they do not re-enter the memtable
+                        let persisted_seqno = persisted_seqnos
+                            .entry(item.keyspace_id)
+                            .or_insert_with(|| tree.get_highest_persisted_seqno());
+
+                        if persisted_seqno.is_some_and(|lsn| lsn >= batch.seqno) {
+                            continue;
+                        }
 
                         match item.value_type {
                             lsm_tree::ValueType::Value => {
@@ -719,15 +753,38 @@ impl Database {
                     }
 
                     for keyspace_id in &batch.cleared_keyspaces {
-                        let Some(keyspace_name) = db.meta_keyspace.resolve_id(*keyspace_id)? else {
+                        let keyspace = match resolved_keyspaces.entry(*keyspace_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let resolved = db
+                                    .meta_keyspace
+                                    .resolve_id(*keyspace_id)?
+                                    .and_then(|name| keyspaces.get(&name).cloned());
+
+                                e.insert(resolved)
+                            }
+                        };
+
+                        let Some(keyspace) = keyspace else {
                             continue;
                         };
 
-                        let Some(keyspace) = keyspaces.get(&keyspace_name) else {
+                        // IMPORTANT: Skip clears that are already reflected in
+                        // the persisted tables, otherwise recovered tables would
+                        // be wiped out erroneously
+                        let persisted_seqno = persisted_seqnos
+                            .entry(*keyspace_id)
+                            .or_insert_with(|| keyspace.tree.get_highest_persisted_seqno());
+
+                        if persisted_seqno.is_some_and(|lsn| lsn >= batch.seqno) {
                             continue;
-                        };
+                        }
 
                         keyspace.tree.clear().ok();
+
+                        // NOTE: The clear wiped the tables, so the cached
+                        // persisted seqno is stale now
+                        persisted_seqnos.insert(*keyspace_id, None);
                     }
                 }
 
