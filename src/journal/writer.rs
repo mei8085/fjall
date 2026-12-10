@@ -28,6 +28,12 @@ pub struct Writer {
 
     compression: CompressionType,
     compression_threshold: usize,
+
+    /// Test-only fault injection: fail after this many successful journal writes.
+    ///
+    /// Used by regression tests to simulate a torn journal tail deterministically.
+    #[cfg(test)]
+    pub(crate) fail_writes_after: Option<usize>,
 }
 
 /// The persist mode allows setting the durability guarantee of previous writes
@@ -146,6 +152,8 @@ impl Writer {
             is_buffer_dirty: false,
             compression: CompressionType::None,
             compression_threshold: 0,
+            #[cfg(test)]
+            fail_writes_after: None,
         })
     }
 
@@ -179,6 +187,8 @@ impl Writer {
                 is_buffer_dirty: false,
                 compression: CompressionType::None,
                 compression_threshold: 0,
+                #[cfg(test)]
+                fail_writes_after: None,
             });
         }
 
@@ -196,7 +206,37 @@ impl Writer {
             is_buffer_dirty: false,
             compression: CompressionType::None,
             compression_threshold: 0,
+            #[cfg(test)]
+            fail_writes_after: None,
         })
+    }
+
+    /// Test-only fault injection: fails the next journal write once the
+    /// configured number of successful writes has been reached.
+    #[cfg(test)]
+    fn maybe_inject_write_failure(&mut self) -> std::io::Result<()> {
+        if let Some(remaining) = self.fail_writes_after.as_mut() {
+            if *remaining == 0 {
+                self.fail_writes_after = None;
+
+                return Err(std::io::Error::other(
+                    "injected journal write failure (test fault injection)",
+                ));
+            }
+
+            *remaining -= 1;
+        }
+
+        Ok(())
+    }
+
+    /// Writes the current encoded buffer into the journal, honoring the test
+    /// fault injection hook.
+    fn write_journal_buf(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        self.maybe_inject_write_failure()?;
+
+        self.file.write_all(&self.buf)
     }
 
     /// Persists the journal file.
@@ -239,7 +279,7 @@ impl Writer {
 
         Entry::Start { item_count, seqno }.encode_into(&mut self.buf)?;
 
-        self.file.write_all(&self.buf)?;
+        self.write_journal_buf()?;
 
         Ok(self.buf.len())
     }
@@ -250,7 +290,7 @@ impl Writer {
 
         Entry::End(checksum).encode_into(&mut self.buf)?;
 
-        self.file.write_all(&self.buf)?;
+        self.write_journal_buf()?;
 
         Ok(self.buf.len())
     }
@@ -285,7 +325,7 @@ impl Writer {
             },
         )?;
 
-        self.file.write_all(&self.buf)?;
+        self.write_journal_buf()?;
 
         hasher.update(&self.buf);
         byte_count += self.buf.len();
@@ -312,7 +352,7 @@ impl Writer {
         self.buf.clear();
 
         Entry::Clear { keyspace_id }.encode_into(&mut self.buf)?;
-        self.file.write_all(&self.buf)?;
+        self.write_journal_buf()?;
         hasher.update(&self.buf);
         byte_count += self.buf.len();
 
@@ -364,7 +404,7 @@ impl Writer {
                 },
             )?;
 
-            self.file.write_all(&self.buf)?;
+            self.write_journal_buf()?;
 
             hasher.update(&self.buf);
             byte_count += self.buf.len();

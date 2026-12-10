@@ -347,12 +347,19 @@ impl Database {
     /// # Errors
     ///
     /// Returns error, if an IO error occurred.
+    ///
+    /// Returns [`crate::Error::Poisoned`] if a previous journal write failed: from
+    /// then on the database can no longer guarantee durability, so this request is
+    /// refused instead of being reported as successful.
     pub fn persist(&self, mode: PersistMode) -> crate::Result<()> {
+        let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
         if self.is_poisoned.is_poisoned() {
             return Err(crate::Error::Poisoned);
         }
 
-        if let Err(e) = self.supervisor.journal.persist(mode) {
+        if let Err(e) = journal_writer.persist(mode) {
             self.is_poisoned.poison();
 
             log::error!(

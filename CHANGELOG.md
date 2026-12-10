@@ -1,3 +1,8 @@
+# Unreleased
+
+- [fix] Poison the database on a failed journal write in `WriteBatch::commit` and `Keyspace::clear`, so later commits and persist requests fail with `Error::Poisoned` instead of reporting success for data that a torn journal tail would discard on restart
+- [fix] Check the poisoned flag while holding the journal write lock in `Database::persist` (TOCTOU)
+
 # 3.1.0
 
 - [feat] Implemented support for compaction filters (custom logic during compactions)

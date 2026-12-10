@@ -96,6 +96,11 @@ impl WriteBatch {
     /// # Errors
     ///
     /// Will return `Err` if an IO error occurs.
+    ///
+    /// If the journal write fails, the database is poisoned: once a torn journal
+    /// tail exists, later commits cannot be guaranteed to be durable, so they are
+    /// refused with [`crate::Error::Poisoned`] instead of being reported as
+    /// successful and then lost on the next restart.
     #[allow(clippy::missing_panics_doc)]
     pub fn commit(mut self) -> crate::Result<()> {
         if self.is_empty() {
@@ -112,7 +117,18 @@ impl WriteBatch {
 
         let batch_seqno = self.db.supervisor.seqno.next();
 
-        journal_writer.write_batch(self.data.iter(), self.data.len(), batch_seqno)?;
+        // IMPORTANT: A mid-batch write failure can leave a partial (unterminated)
+        // record at the journal tail. Any later batch that reports success would
+        // be discarded on recovery when the torn record is truncated, so the
+        // database must be poisoned here, just like on a persist failure.
+        journal_writer
+            .write_batch(self.data.iter(), self.data.len(), batch_seqno)
+            .inspect_err(|e| {
+                log::error!(
+                    "journal write failed, which is a FATAL, and possibly hardware-related, failure: {e:?}"
+                );
+                self.db.is_poisoned.poison();
+            })?;
 
         if let Some(mode) = self.durability {
             if let Err(e) = journal_writer.persist(mode) {

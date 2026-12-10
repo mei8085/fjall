@@ -244,7 +244,14 @@ impl Keyspace {
 
         let seqno = self.supervisor.seqno.next();
 
-        journal_writer.write_clear(self.id, seqno)?;
+        journal_writer
+            .write_clear(self.id, seqno)
+            .inspect_err(|e| {
+                log::error!(
+                    "journal write failed, which is a FATAL, and possibly hardware-related, failure: {e:?}"
+                );
+                self.is_poisoned.poison();
+            })?;
 
         if !self.config.manual_journal_persist {
             journal_writer
